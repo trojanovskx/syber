@@ -1,0 +1,186 @@
+#include <Servo.h>
+
+// ================= SHARED TIMING (both legs) =================
+const int PUMP_SPEED = 185;
+const unsigned long INFLATE_TIME = 1500;
+const unsigned long IDLE_TIME    = 500;
+const unsigned long DEFLATE_TIME = 1500;
+const unsigned long MOVE_TIME    = 1500;  // servo, ms for one direction
+const unsigned long STOP         = 500;   // servo pause at each end, ms
+// one full cycle = 4000 ms for pump and servo
+
+// ================= WALK =================
+const unsigned long RIGHT_LEG_OFFSET = 2000;  // 0 = legs together, 2000 = alternate
+
+// ================= LEG DEFINITION =================
+enum PneuState  { INFLATE, IDLE_AFTER_INFLATE, DEFLATE, IDLE_AFTER_DEFLATE };
+enum ServoState { MOVE_TO_B, STOP_AT_B, MOVE_TO_A, STOP_AT_A };
+
+struct Leg {
+  // settings
+  int pinE, pinM, valveIn, valveOut, servoPin;
+  int angleA, angleB;
+  bool reverseServo, reversePneu;
+  unsigned long startDelay;
+  Servo* servo;
+  // running state (filled in automatically)
+  bool started;
+  PneuState pState;  unsigned long pStart;
+  ServoState sState; unsigned long sStart;
+  int lastAngle;
+};
+
+Servo servoFL, servoFR;
+
+Leg frontLeft = {
+  6, 5, A0, A1, 11,   // pump E2, pump M2, inlet valve, outlet valve, servo pin
+  0, 55,              // ANGLE_A, ANGLE_B
+  true, false,        // REVERSE_SERVO, REVERSE_PNEU
+  0,                  // start delay (ms)
+  &servoFL
+};
+
+Leg frontRight = {
+  3, 4, A2, A3, 10,   // pump E1, pump M1, inlet valve, outlet valve, servo pin
+  10, 65,             // ANGLE_A, ANGLE_B
+  false, false,       // REVERSE_SERVO, REVERSE_PNEU
+  RIGHT_LEG_OFFSET,   // start delay (ms)
+  &servoFR
+};
+
+// ================= PUMP + VALVE ACTIONS =================
+void inflate(Leg& L) {
+  digitalWrite(L.valveIn, LOW);    // inlet draws from open air (#1)
+  digitalWrite(L.valveOut, HIGH);  // outlet pushes into balloon (#2)
+  analogWrite(L.pinE, PUMP_SPEED);
+}
+
+void deflate(Leg& L) {
+  digitalWrite(L.valveIn, HIGH);   // inlet draws from balloon (#2)
+  digitalWrite(L.valveOut, LOW);   // outlet vents to open air (#1)
+  analogWrite(L.pinE, PUMP_SPEED);
+}
+
+void idle(Leg& L) {
+  analogWrite(L.pinE, 0);
+  digitalWrite(L.valveIn, LOW);    // both #2 closed -> balloon sealed
+  digitalWrite(L.valveOut, LOW);
+}
+
+void enterPneu(Leg& L, PneuState s) {
+  L.pState = s;
+  L.pStart = millis();
+  switch (s) {
+    case INFLATE:            inflate(L); break;
+    case IDLE_AFTER_INFLATE: idle(L);    break;
+    case DEFLATE:            deflate(L); break;
+    case IDLE_AFTER_DEFLATE: idle(L);    break;
+  }
+}
+
+void updatePneumatics(Leg& L) {
+  unsigned long elapsed = millis() - L.pStart;
+
+  switch (L.pState) {
+    case INFLATE:
+      if (elapsed >= INFLATE_TIME) enterPneu(L, IDLE_AFTER_INFLATE);
+      break;
+    case IDLE_AFTER_INFLATE:
+      if (elapsed >= IDLE_TIME) enterPneu(L, DEFLATE);
+      break;
+    case DEFLATE:
+      if (elapsed >= DEFLATE_TIME) enterPneu(L, IDLE_AFTER_DEFLATE);
+      break;
+    case IDLE_AFTER_DEFLATE:
+      if (elapsed >= IDLE_TIME) enterPneu(L, INFLATE);
+      break;
+  }
+}
+
+// ================= SERVO ACTIONS =================
+void writeAngle(Leg& L, int a) {
+  if (a != L.lastAngle) {
+    L.servo->write(a);
+    L.lastAngle = a;
+  }
+}
+
+void enterServo(Leg& L, ServoState s) {
+  L.sState = s;
+  L.sStart = millis();
+}
+
+void updateServo(Leg& L) {
+  unsigned long elapsed = millis() - L.sStart;
+  int span = L.angleB - L.angleA;
+
+  switch (L.sState) {
+    case MOVE_TO_B:
+      if (elapsed >= MOVE_TIME) {
+        writeAngle(L, L.angleB);
+        enterServo(L, STOP_AT_B);
+      } else {
+        writeAngle(L, L.angleA + (long)span * elapsed / MOVE_TIME);
+      }
+      break;
+
+    case STOP_AT_B:
+      if (elapsed >= STOP) enterServo(L, MOVE_TO_A);
+      break;
+
+    case MOVE_TO_A:
+      if (elapsed >= MOVE_TIME) {
+        writeAngle(L, L.angleA);
+        enterServo(L, STOP_AT_A);
+      } else {
+        writeAngle(L, L.angleB - (long)span * elapsed / MOVE_TIME);
+      }
+      break;
+
+    case STOP_AT_A:
+      if (elapsed >= STOP) enterServo(L, MOVE_TO_B);
+      break;
+  }
+}
+
+// ================= LEG CONTROL =================
+void setupLeg(Leg& L) {
+  pinMode(L.pinE, OUTPUT);
+  pinMode(L.pinM, OUTPUT);
+  pinMode(L.valveIn, OUTPUT);
+  pinMode(L.valveOut, OUTPUT);
+  digitalWrite(L.pinM, HIGH);      // pump direction
+
+  L.servo->attach(L.servoPin);
+  L.started = false;
+  L.lastAngle = -1;
+
+  idle(L);                                              // sealed while waiting
+  writeAngle(L, L.reverseServo ? L.angleB : L.angleA);  // go to start position
+}
+
+void startLeg(Leg& L) {
+  L.started = true;
+  enterServo(L, L.reverseServo ? MOVE_TO_A : MOVE_TO_B);
+  enterPneu(L, L.reversePneu ? DEFLATE : INFLATE);
+}
+
+void updateLeg(Leg& L) {
+  if (!L.started) {
+    if (millis() >= L.startDelay) startLeg(L);
+    else return;                   // still waiting for its turn
+  }
+  updatePneumatics(L);
+  updateServo(L);
+}
+
+// ================= MAIN =================
+void setup() {
+  setupLeg(frontLeft);
+  setupLeg(frontRight);
+}
+
+void loop() {
+  updateLeg(frontLeft);
+  updateLeg(frontRight);
+}
